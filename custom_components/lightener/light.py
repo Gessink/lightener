@@ -329,6 +329,10 @@ class LightenerLight(LightGroup):
 
         common_level: set = None
 
+        # Possible Lightener levels of the controlled lights that are on, used as a
+        # best-fit fallback when no single Lightener level matches all lights.
+        on_levels: list[list[int]] = []
+
         if self.is_on:
             # Calculates the brighteness by checking if the current levels in al controlled lights
             # preciselly match one of the possible values for this lightener.
@@ -365,9 +369,13 @@ class LightenerLight(LightGroup):
                             )
 
                             if entity_brightness is not None:
-                                levels.append(
-                                    entity.translate_brightness_back(entity_brightness)
+                                entity_levels = entity.translate_brightness_back(
+                                    entity_brightness
                                 )
+                                levels.append(entity_levels)
+
+                                if state.state == STATE_ON:
+                                    on_levels.append(entity_levels)
                             else:
                                 levels.append([])
 
@@ -390,6 +398,12 @@ class LightenerLight(LightGroup):
                 if self.is_on or was_off
                 else None
             )
+
+            # Without any known level (e.g. one light turned on by itself while the
+            # Lightener was off), report the level that best fits the lights that are on
+            # instead of no brightness at all.
+            if self._attr_brightness is None and self.is_on:
+                self._attr_brightness = best_fit_brightness(on_levels)
 
         _LOGGER.debug(
             "Setting the brightness of `%s` to `%s`",
@@ -470,6 +484,27 @@ class LightenerControlledLight:
             return self.to_lightener_levels_on_off[int(brightness)]
 
         return levels
+
+
+def best_fit_brightness(on_levels: list[list[int]]) -> int | None:
+    """Calculate the Lightener level that best fits the lights that are on.
+
+    Each item holds the possible Lightener levels of one light that is on. Prefer the
+    lowest level that all of them share. If they share none, take the highest of their
+    lowest possible levels. Return None when no light that is on has a known level.
+    """
+
+    candidates = [set(levels) for levels in on_levels if levels]
+
+    if not candidates:
+        return None
+
+    common = set.intersection(*candidates)
+
+    if common:
+        return min(common)
+
+    return max(min(levels) for levels in candidates)
 
 
 def translate_config_to_brightness(config: dict) -> dict:

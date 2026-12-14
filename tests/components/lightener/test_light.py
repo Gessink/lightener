@@ -14,6 +14,7 @@ from custom_components.lightener.light import (
     LightenerControlledLight,
     LightenerLight,
     async_setup_platform,
+    best_fit_brightness,
     create_brightness_map,
     create_reverse_brightness_map,
     create_reverse_brightness_map_on_off,
@@ -502,6 +503,183 @@ async def test_lightener_light_async_update_group_state_onoff(
 
     assert lightener.color_mode == ColorMode.BRIGHTNESS
     assert lightener.supported_color_modes == {ColorMode.BRIGHTNESS}
+
+
+###########################################################
+### Best-fit brightness when the controlled lights match no single level
+
+# A night light that reaches 100% at 80% and spots that start at 25% and reach 10% at 50%.
+BEST_FIT_CONFIG = {
+    "friendly_name": "Test",
+    "entities": {
+        "light.test1": {"80": "100"},
+        "light.test2": {"25": "0", "50": "10"},
+    },
+}
+
+
+async def _set_light_states(hass: HomeAssistant, states: dict) -> None:
+    """Set the state of controlled lights from outside the Lightener."""
+
+    for entity_id, brightness in states.items():
+        if brightness is None:
+            hass.states.async_set(entity_id=entity_id, new_state="off")
+        else:
+            hass.states.async_set(
+                entity_id=entity_id,
+                new_state="on",
+                attributes={"brightness": brightness},
+            )
+
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize(
+    "states, expected_brightness",
+    [
+        # Night light alone at 40%: only Lightener level 82 explains it.
+        ({"light.test1": 102, "light.test2": None}, 82),
+        # Spots alone at 50%: only Lightener level 185 explains it.
+        ({"light.test1": None, "light.test2": 128}, 185),
+        # Both on, but at levels of different Lightener levels (82 and 185).
+        ({"light.test1": 102, "light.test2": 128}, 185),
+    ],
+)
+async def test_lightener_best_fit_when_turned_on_from_outside(
+    states, expected_brightness, hass: HomeAssistant, create_lightener
+):
+    """Test the brightness reported when lights are turned on outside the Lightener."""
+
+    lightener: LightenerLight = await create_lightener(config=BEST_FIT_CONFIG)
+
+    await _set_light_states(hass, {"light.test1": None, "light.test2": None})
+    assert hass.states.get("light.test").state == "off"
+
+    await _set_light_states(hass, states)
+
+    assert hass.states.get("light.test").state == "on"
+    assert lightener.brightness == expected_brightness
+    assert hass.states.get("light.test").attributes["brightness"] == expected_brightness
+
+
+@pytest.mark.parametrize(
+    "states, expected_brightness",
+    [
+        # Lightener level 200 sets the night light to 250 and the spots to 156.
+        ({"light.test1": 250, "light.test2": 156}, 200),
+        # Lightener level 255 sets both to 255.
+        ({"light.test1": 255, "light.test2": 255}, 255),
+    ],
+)
+async def test_lightener_best_fit_exact_match_unchanged(
+    states, expected_brightness, hass: HomeAssistant, create_lightener
+):
+    """Test that lights on their curve still report the exactly matching level."""
+
+    lightener: LightenerLight = await create_lightener(config=BEST_FIT_CONFIG)
+
+    await _set_light_states(hass, {"light.test1": None, "light.test2": None})
+    await _set_light_states(hass, states)
+
+    assert lightener.brightness == expected_brightness
+
+
+async def test_lightener_best_fit_turn_on_unchanged(
+    hass: HomeAssistant, create_lightener
+):
+    """Test that turning on the Lightener reports the level it was turned on with."""
+
+    lightener: LightenerLight = await create_lightener(config=BEST_FIT_CONFIG)
+
+    await lightener.async_turn_on(brightness=150)
+    await hass.async_block_till_done()
+
+    assert hass.states.get("light.test1").attributes["brightness"] == 188
+    assert hass.states.get("light.test2").attributes["brightness"] == 66
+    assert lightener.brightness == 150
+
+
+async def test_lightener_best_fit_keeps_known_level(
+    hass: HomeAssistant, create_lightener
+):
+    """Test that a known level is kept when one light is changed from outside."""
+
+    lightener: LightenerLight = await create_lightener(config=BEST_FIT_CONFIG)
+
+    await lightener.async_turn_on(brightness=150)
+    await hass.async_block_till_done()
+
+    # The spots are turned off by themselves: no level matches, the known level stays.
+    await _set_light_states(hass, {"light.test2": None})
+
+    assert hass.states.get("light.test").state == "on"
+    assert lightener.brightness == 150
+
+
+@pytest.mark.parametrize(
+    "states, expected_brightness",
+    [
+        # The on/off light is off up to Lightener level 128, so 129 is the lowest
+        # level that explains it being on.
+        ({"light.test_onoff": "on", "light.test1": None}, 129),
+        # The dimmable light at 30 only fits Lightener level 30, where the on/off
+        # light is off: the highest of the lowest levels wins.
+        ({"light.test_onoff": "on", "light.test1": 30}, 129),
+        # The dimmable light alone.
+        ({"light.test_onoff": "off", "light.test1": 30}, 30),
+    ],
+)
+async def test_lightener_best_fit_onoff(
+    states, expected_brightness, hass: HomeAssistant, create_lightener
+):
+    """Test the best-fit brightness with an on/off light."""
+
+    lightener: LightenerLight = await create_lightener(
+        config={
+            "friendly_name": "Test",
+            "entities": {
+                "light.test1": {},
+                "light.test_onoff": {"50": "0"},
+            },
+        }
+    )
+
+    # Keep the on/off capabilities in the state, the light type is read from them.
+    onoff_attributes = {
+        "supported_color_modes": [ColorMode.ONOFF],
+        "color_mode": ColorMode.ONOFF,
+    }
+
+    hass.states.async_set(
+        entity_id="light.test_onoff", new_state="off", attributes=onoff_attributes
+    )
+    await _set_light_states(hass, {"light.test1": None})
+    assert hass.states.get("light.test").state == "off"
+
+    hass.states.async_set(
+        entity_id="light.test_onoff",
+        new_state=states.pop("light.test_onoff"),
+        attributes=onoff_attributes,
+    )
+    await _set_light_states(hass, states)
+
+    assert lightener.brightness == expected_brightness
+
+
+@pytest.mark.parametrize(
+    "on_levels, expected_brightness",
+    [
+        ([], None),
+        ([[]], None),
+        ([[10, 20, 30], [20, 30]], 20),
+        ([[10, 20], [30, 40]], 30),
+        ([[10, 20], []], 10),
+    ],
+)
+def test_best_fit_brightness(on_levels, expected_brightness):
+    """Test the best_fit_brightness function."""
+
+    assert best_fit_brightness(on_levels) == expected_brightness
 
 
 ###########################################################
